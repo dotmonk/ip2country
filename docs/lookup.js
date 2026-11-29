@@ -240,5 +240,63 @@ export async function resolveIpDetails(ip) {
     countryCode: code,
   };
   const flag = await loadFlag(code);
-  return { code, ...entry, flag };
+  return { code, ...entry, flag, ip };
+}
+
+/** Split a bulk paste into unique IP strings (newlines, commas, spaces, semicolons). */
+export function parseIpList(text) {
+  const seen = new Set();
+  const ips = [];
+  for (const part of String(text || "").split(/[\s,;]+/)) {
+    const ip = part.trim();
+    if (!ip || seen.has(ip)) continue;
+    seen.add(ip);
+    ips.push(ip);
+  }
+  return ips;
+}
+
+/**
+ * Resolve many IPs and group by country/special code.
+ * Returns { countries, specials, failures, total }.
+ * `countries` have map coordinates when available; `specials` do not.
+ */
+export async function resolveIpsBulk(text) {
+  const ips = parseIpList(text);
+  const byCode = new Map();
+  const failures = [];
+
+  for (const ip of ips) {
+    try {
+      const result = await resolveIpDetails(ip);
+      if (!result) {
+        failures.push({ ip, error: "No match" });
+        continue;
+      }
+      const existing = byCode.get(result.code);
+      if (existing) {
+        existing.ips.push(ip);
+      } else {
+        byCode.set(result.code, { ...result, ips: [ip] });
+      }
+    } catch (err) {
+      failures.push({
+        ip,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const groups = [...byCode.values()];
+  const countries = [];
+  const specials = [];
+  for (const group of groups) {
+    if (typeof group.lat === "number" && typeof group.lon === "number") {
+      countries.push(group);
+    } else {
+      specials.push(group);
+    }
+  }
+
+  return { countries, specials, failures, total: ips.length };
 }

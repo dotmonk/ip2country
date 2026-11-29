@@ -1,17 +1,15 @@
 import Component, { html } from "janus-elements";
 import "janus-elements/ui/base-theme";
 import "janus-elements/ui/button";
-import "janus-elements/ui/input";
 import "janus-elements/ui/card";
 import "janus-elements/ui/field";
-import SearchIcon from "janus-elements/ui/icons/search";
 import MapPinIcon from "janus-elements/ui/icons/map-pin";
 import SunIcon from "janus-elements/ui/icons/sun";
 import MoonIcon from "janus-elements/ui/icons/moon";
 import DayNightIcon from "janus-elements/ui/icons/day-night";
 
 import { ensureGreenTheme } from "./theme.js";
-import { loadMeta, resolveIpDetails } from "./lookup.js";
+import { loadMeta, resolveIpsBulk } from "./lookup.js";
 import { CountryMap } from "./map.js";
 
 ensureGreenTheme();
@@ -19,7 +17,7 @@ ensureGreenTheme();
 const countryMap = new CountryMap();
 
 const shellStyle = {
-  maxWidth: "720px",
+  maxWidth: "760px",
   margin: "0 auto",
   padding: "32px 20px 64px",
 };
@@ -33,17 +31,31 @@ const brandRowStyle = {
 
 const formRowStyle = {
   display: "flex",
-  flexWrap: "wrap",
-  gap: "10px",
-  alignItems: "center",
-  marginTop: "16px",
+  flexDirection: "column",
+  gap: "12px",
+  marginTop: "8px",
+};
+
+const textareaStyle = {
+  width: "100%",
+  minHeight: "120px",
+  boxSizing: "border-box",
+  resize: "vertical",
+  padding: "10px 12px",
+  borderRadius: "var(--janus-radius)",
+  border: "1px solid var(--janus-border)",
+  background: "var(--janus-raised)",
+  color: "var(--janus-text)",
+  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+  fontSize: "0.85rem",
+  lineHeight: "1.45",
 };
 
 const resultGridStyle = {
   display: "grid",
   gridTemplateColumns: "auto 1fr",
   gap: "16px 20px",
-  alignItems: "center",
+  alignItems: "start",
 };
 
 const flagStyle = {
@@ -73,20 +85,35 @@ const mutedStyle = {
   margin: "0 0 20px",
 };
 
+const ipListStyle = {
+  margin: "8px 0 0",
+  padding: "0",
+  listStyle: "none",
+  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+  fontSize: "0.8rem",
+  display: "flex",
+  flexWrap: "wrap",
+  gap: "6px 12px",
+};
+
 class Ip2cApp extends Component {
   constructor() {
     super();
     this.state = {
       mode: "system",
-      ip: "",
+      ipsText: "",
       loading: false,
       error: null,
-      result: null,
+      summary: null,
+      specials: [],
+      failures: [],
+      selected: [],
       meta: null,
     };
   }
 
   componentDidMount() {
+    countryMap.setOnSelect((groups) => this.setState({ selected: groups }));
     loadMeta()
       .then((meta) => this.setState({ meta }))
       .catch(() => {});
@@ -98,8 +125,8 @@ class Ip2cApp extends Component {
       const response = await fetch("https://api.ipify.org?format=json");
       if (!response.ok) return;
       const data = await response.json();
-      if (data && data.ip && !this.state.ip) {
-        this.setState({ ip: data.ip });
+      if (data && data.ip && !this.state.ipsText.trim()) {
+        this.setState({ ipsText: data.ip });
       }
     } catch {
       // optional convenience; ignore failures
@@ -111,75 +138,211 @@ class Ip2cApp extends Component {
   }
 
   async resolve() {
-    const ip = this.state.ip.trim();
-    if (!ip) {
-      this.setState({ error: "Enter an IPv4 or IPv6 address", result: null });
+    const text = this.state.ipsText.trim();
+    if (!text) {
+      this.setState({
+        error: "Enter one or more IPv4 or IPv6 addresses",
+        summary: null,
+        specials: [],
+        failures: [],
+        selected: [],
+      });
+      countryMap.show(null);
       return;
     }
-    this.setState({ loading: true, error: null });
+
+    this.setState({
+      loading: true,
+      error: null,
+      selected: [],
+    });
+
     try {
-      const result = await resolveIpDetails(ip);
-      if (!result) {
+      const { countries, specials, failures, total } =
+        await resolveIpsBulk(text);
+
+      if (countries.length === 0 && specials.length === 0) {
         this.setState({
           loading: false,
-          result: null,
-          error: "No match for that address",
+          summary: null,
+          specials: [],
+          failures,
+          selected: [],
+          error:
+            failures.length > 0
+              ? `No matches (${failures.length} failed)`
+              : "No match for those addresses",
         });
         countryMap.show(null);
         return;
       }
-      this.setState({ loading: false, result, error: null });
-      countryMap.show(result);
+
+      const hitCount = countries.reduce((n, c) => n + c.ips.length, 0);
+      const specialCount = specials.reduce((n, c) => n + c.ips.length, 0);
+      this.setState({
+        loading: false,
+        error: null,
+        specials,
+        failures,
+        selected: [],
+        summary: {
+          total,
+          countries: countries.length,
+          hits: hitCount,
+          specials: specialCount,
+          failed: failures.length,
+        },
+      });
+      countryMap.show(countries);
     } catch (err) {
       this.setState({
         loading: false,
-        result: null,
+        summary: null,
+        specials: [],
+        failures: [],
+        selected: [],
         error: err instanceof Error ? err.message : String(err),
       });
       countryMap.show(null);
     }
   }
 
-  renderResult() {
-    const { result } = this.state;
-    if (!result) return "";
-
-    const flagImg = result.flag
+  renderGroupCard(group, index) {
+    const flagImg = group.flag
       ? html`<img
           style=${flagStyle}
-          alt=${`${result.description || result.code} flag`}
-          src=${`data:image/svg+xml;base64,${result.flag}`}
+          alt=${`${group.description || group.code} flag`}
+          src=${`data:image/svg+xml;base64,${group.flag}`}
         />`
       : html`<span style=${{ color: "var(--janus-text-muted)" }}>No flag</span>`;
 
     const coords =
-      typeof result.lat === "number" && typeof result.lon === "number"
-        ? `${result.lat}, ${result.lon}`
+      typeof group.lat === "number" && typeof group.lon === "number"
+        ? `${group.lat}, ${group.lon}`
         : "—";
 
+    const ips = Array.isArray(group.ips) ? group.ips : [];
+
     return html`
-      <Card title="Result" style=${{ marginTop: "20px" }}>
-        <div style=${resultGridStyle}>
-          ${flagImg}
-          <div>
-            <div style=${{ fontSize: "1.25rem", fontWeight: "600" }}>
-              ${result.description || result.code}
-            </div>
-            <div style=${{ color: "var(--janus-text-muted)", marginTop: "4px" }}>
-              ${result.countryCode || result.code}
-              · ${result.type}
-            </div>
-            <div style=${{ marginTop: "8px", fontSize: "0.9rem" }}>
-              Position: ${coords}
-            </div>
+      <div
+        key=${group.code || index}
+        style=${{
+          ...resultGridStyle,
+          ...(index > 0
+            ? {
+                marginTop: "16px",
+                paddingTop: "16px",
+                borderTop: "1px solid var(--janus-border)",
+              }
+            : {}),
+        }}
+      >
+        ${flagImg}
+        <div>
+          <div style=${{ fontSize: "1.15rem", fontWeight: "600" }}>
+            ${group.description || group.code}
           </div>
+          <div style=${{ color: "var(--janus-text-muted)", marginTop: "4px" }}>
+            ${group.countryCode || group.code}
+            · ${group.type}
+            · ${ips.length} hit${ips.length === 1 ? "" : "s"}
+          </div>
+          <div style=${{ marginTop: "8px", fontSize: "0.9rem" }}>
+            Position: ${coords}
+          </div>
+          ${ips.length
+            ? html`<ul style=${ipListStyle}>
+                ${ips.map((ip) => html`<li key=${ip}>${ip}</li>`)}
+              </ul>`
+            : ""}
         </div>
-      </Card>
+      </div>
+    `;
+  }
+
+  renderSelected() {
+    const { selected } = this.state;
+    if (!selected || selected.length === 0) {
+      return html`
+        <p style=${{ ...mutedStyle, margin: "12px 0 0" }}>
+          Click a marker for country details. Nearby countries on the current
+          zoom share the same tooltip and details.
+        </p>
+      `;
+    }
+
+    const title =
+      selected.length === 1
+        ? selected[0].description || selected[0].code
+        : `${selected.length} nearby countries`;
+
+    return html`
+      <div
+        style=${{
+          marginTop: "14px",
+          padding: "14px 16px",
+          borderRadius: "var(--janus-radius)",
+          border: "1px solid var(--janus-border)",
+          background: "var(--janus-raised)",
+        }}
+      >
+        <div
+          style=${{
+            fontSize: "0.8rem",
+            fontWeight: "600",
+            letterSpacing: "0.02em",
+            textTransform: "uppercase",
+            color: "var(--janus-text-muted)",
+            marginBottom: "10px",
+          }}
+        >
+          ${title}
+        </div>
+        ${selected.map((group, index) => this.renderGroupCard(group, index))}
+      </div>
+    `;
+  }
+
+  renderSummary() {
+    const { summary, specials, failures } = this.state;
+    if (!summary) return "";
+
+    return html`
+      <p style=${{ ...mutedStyle, margin: "12px 0 0" }}>
+        ${summary.hits} mapped hit${summary.hits === 1 ? "" : "s"} across
+        ${summary.countries} countr${summary.countries === 1 ? "y" : "ies"}
+        ${summary.specials
+          ? ` · ${summary.specials} special range${summary.specials === 1 ? "" : "s"}`
+          : ""}
+        ${summary.failed
+          ? ` · ${summary.failed} failed`
+          : ""}
+        · ${summary.total} unique address${summary.total === 1 ? "" : "es"}
+      </p>
+      ${specials.length
+        ? html`<div style=${{ marginTop: "10px" }}>
+            ${specials.map((group, index) => this.renderGroupCard(group, index))}
+          </div>`
+        : ""}
+      ${failures.length
+        ? html`<ul
+            style=${{
+              ...ipListStyle,
+              color: "var(--janus-error)",
+              marginTop: "10px",
+            }}
+          >
+            ${failures.map(
+              (f) =>
+                html`<li key=${f.ip}>${f.ip}: ${f.error}</li>`,
+            )}
+          </ul>`
+        : ""}
     `;
   }
 
   render() {
-    const { mode, ip, loading, error, meta } = this.state;
+    const { mode, ipsText, loading, error, meta } = this.state;
     const ModeIcon =
       mode === "light" ? SunIcon : mode === "dark" ? MoonIcon : DayNightIcon;
 
@@ -224,26 +387,30 @@ class Ip2cApp extends Component {
           </Button>
         </div>
 
-        <Card title="Lookup" subtitle="Loads only the chunk for that address">
+        <Card
+          title="Lookup"
+          subtitle="One address per line, or separated by commas / spaces"
+        >
           <div style=${formRowStyle}>
-            <Field label="IP address" style=${{ flex: "1 1 240px" }}>
-              <Input
-                color="accent"
-                headIcon=${SearchIcon}
-                placeholder="8.8.8.8 or 2001:4860:4860::8888"
-                value=${ip}
+            <Field label="IP addresses">
+              <textarea
+                style=${textareaStyle}
+                placeholder=${"8.8.8.8\n1.1.1.1\n2001:4860:4860::8888"}
+                value=${ipsText}
                 onInput=${(event) =>
-                  this.setState({ ip: event.target.value })}
-              />
+                  this.setState({ ipsText: event.target.value })}
+              ></textarea>
             </Field>
-            <Button
-              color="accent"
-              headIcon=${MapPinIcon}
-              disabled=${loading}
-              onClick=${() => this.resolve()}
-            >
-              ${loading ? "Resolving…" : "Resolve"}
-            </Button>
+            <div>
+              <Button
+                color="accent"
+                headIcon=${MapPinIcon}
+                disabled=${loading}
+                onClick=${() => this.resolve()}
+              >
+                ${loading ? "Resolving…" : "Resolve"}
+              </Button>
+            </div>
           </div>
           ${error
             ? html`<p
@@ -253,16 +420,16 @@ class Ip2cApp extends Component {
                 }}
               >${error}</p>`
             : ""}
+          ${this.renderSummary()}
         </Card>
-
-        ${this.renderResult()}
 
         <Card
           title="Map"
-          subtitle="Country centre point, not the address's precise location"
+          subtitle="Country centre points · numbers show hit counts · hover for details"
           style=${{ marginTop: "20px" }}
         >
           ${countryMap.host}
+          ${this.renderSelected()}
         </Card>
 
         <Card
