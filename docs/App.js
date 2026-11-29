@@ -3,13 +3,21 @@ import "janus-elements/ui/base-theme";
 import "janus-elements/ui/button";
 import "janus-elements/ui/card";
 import "janus-elements/ui/field";
+import "janus-elements/ui/number-input";
+import "janus-elements/ui/select";
 import MapPinIcon from "janus-elements/ui/icons/map-pin";
 import SunIcon from "janus-elements/ui/icons/sun";
 import MoonIcon from "janus-elements/ui/icons/moon";
 import DayNightIcon from "janus-elements/ui/icons/day-night";
 
 import { ensureGreenTheme } from "./theme.js";
-import { loadMeta, resolveIpsBulk } from "./lookup.js";
+import {
+  ALL_COUNTRIES,
+  loadCountryOptions,
+  loadMeta,
+  randomIpsForCountry,
+  resolveIpsBulk,
+} from "./lookup.js";
 import { CountryMap } from "./map.js";
 
 ensureGreenTheme();
@@ -34,6 +42,13 @@ const formRowStyle = {
   flexDirection: "column",
   gap: "12px",
   marginTop: "8px",
+};
+
+const sampleRowStyle = {
+  display: "flex",
+  flexWrap: "wrap",
+  gap: "10px",
+  alignItems: "flex-end",
 };
 
 const textareaStyle = {
@@ -103,12 +118,16 @@ class Ip2cApp extends Component {
       mode: "system",
       ipsText: "",
       loading: false,
+      sampling: false,
       error: null,
       summary: null,
       specials: [],
       failures: [],
       selected: [],
       meta: null,
+      countryOptions: [],
+      sampleCount: 5,
+      sampleCountry: ALL_COUNTRIES,
     };
   }
 
@@ -117,7 +136,49 @@ class Ip2cApp extends Component {
     loadMeta()
       .then((meta) => this.setState({ meta }))
       .catch(() => {});
+    loadCountryOptions()
+      .then((countryOptions) => {
+        const sampleCountry =
+          countryOptions.some((opt) => opt.value === this.state.sampleCountry)
+            ? this.state.sampleCountry
+            : countryOptions[0]?.value || ALL_COUNTRIES;
+        this.setState({ countryOptions, sampleCountry });
+      })
+      .catch(() => {});
     this.detectVisitorIp();
+  }
+
+  async addRandomIps() {
+    const count = this.state.sampleCount;
+    const country = this.state.sampleCountry;
+    if (!country) {
+      this.setState({ error: "Choose a country for random IPs" });
+      return;
+    }
+    if (!count || count < 1) {
+      this.setState({ error: "Enter how many random IPs to add" });
+      return;
+    }
+
+    this.setState({ sampling: true, error: null });
+    try {
+      const ips = await randomIpsForCountry(country, count);
+      if (ips.length === 0) {
+        this.setState({
+          sampling: false,
+          error: `Could not sample IPs for ${country}`,
+        });
+        return;
+      }
+      const existing = this.state.ipsText.trim();
+      const ipsText = existing ? `${existing}\n${ips.join("\n")}` : ips.join("\n");
+      this.setState({ sampling: false, ipsText, error: null });
+    } catch (err) {
+      this.setState({
+        sampling: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   async detectVisitorIp() {
@@ -342,7 +403,17 @@ class Ip2cApp extends Component {
   }
 
   render() {
-    const { mode, ipsText, loading, error, meta } = this.state;
+    const {
+      mode,
+      ipsText,
+      loading,
+      sampling,
+      error,
+      meta,
+      countryOptions,
+      sampleCount,
+      sampleCountry,
+    } = this.state;
     const ModeIcon =
       mode === "light" ? SunIcon : mode === "dark" ? MoonIcon : DayNightIcon;
 
@@ -401,6 +472,42 @@ class Ip2cApp extends Component {
                   this.setState({ ipsText: event.target.value })}
               ></textarea>
             </Field>
+            <div style=${sampleRowStyle}>
+              <Field label="Random count" style=${{ flex: "0 1 110px" }}>
+                <NumberInput
+                  color="accent"
+                  min=${1}
+                  max=${1000}
+                  step=${1}
+                  value=${sampleCount}
+                  onChange=${(value) =>
+                    this.setState({
+                      sampleCount:
+                        value === undefined ? 1 : Math.max(1, Math.min(1000, value)),
+                    })}
+                />
+              </Field>
+              <Field label="Country" style=${{ flex: "1 1 220px" }}>
+                <Select
+                  color="accent"
+                  style=${{ width: "100%" }}
+                  searchable=${true}
+                  clearable=${false}
+                  placeholder="Select country"
+                  options=${countryOptions}
+                  value=${sampleCountry}
+                  onChange=${(value) =>
+                    this.setState({ sampleCountry: value || "" })}
+                />
+              </Field>
+              <Button
+                color="accent"
+                disabled=${sampling || !sampleCountry}
+                onClick=${() => this.addRandomIps()}
+              >
+                ${sampling ? "Adding…" : "Add random"}
+              </Button>
+            </div>
             <div>
               <Button
                 color="accent"
@@ -445,6 +552,7 @@ class Ip2cApp extends Component {
           <code style=${codeBlockStyle}
 >data/meta.json
 data/details.json
+data/country-ipv4.json   → {CC:[{s,e}, ...]}
 data/flags/{CC}.json
 data/ipv4/{0-255}.json   → [{s,e,c}, ...]
 data/ipv6/{hhhh}.json    → [{su,eu,sl,el,c}, ...]</code>

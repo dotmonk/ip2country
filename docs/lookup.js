@@ -300,3 +300,149 @@ export async function resolveIpsBulk(text) {
 
   return { countries, specials, failures, total: ips.length };
 }
+
+let countryIpv4Promise = null;
+
+export async function loadCountryIpv4Index() {
+  if (!countryIpv4Promise) {
+    countryIpv4Promise = fetchJson("country-ipv4.json");
+  }
+  return countryIpv4Promise;
+}
+
+/** Sentinel value for sampling across every country in the index. */
+export const ALL_COUNTRIES = "*";
+
+/** Country select options for codes that have IPv4 sample ranges. */
+export async function loadCountryOptions() {
+  const [details, index] = await Promise.all([
+    loadDetails(),
+    loadCountryIpv4Index(),
+  ]);
+  const countries = Object.keys(index)
+    .map((code) => {
+      const entry = details[code];
+      const label = entry?.description || code;
+      return {
+        value: code,
+        name: `${label} (${code})`,
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return [{ value: ALL_COUNTRIES, name: "All countries" }, ...countries];
+}
+
+function numberToIpv4(num) {
+  const n = num >>> 0;
+  return `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+}
+
+function rangeSize(range) {
+  return (range.e >>> 0) - (range.s >>> 0) + 1;
+}
+
+function pickWeightedRange(ranges) {
+  let total = 0;
+  const sizes = ranges.map((range) => {
+    const size = rangeSize(range);
+    total += size;
+    return size;
+  });
+  if (total <= 0) {
+    return ranges[0];
+  }
+  let cursor = Math.random() * total;
+  for (let i = 0; i < ranges.length; i += 1) {
+    cursor -= sizes[i];
+    if (cursor <= 0) {
+      return ranges[i];
+    }
+  }
+  return ranges[ranges.length - 1];
+}
+
+function randomIpv4InRange(range) {
+  const start = range.s >>> 0;
+  const size = rangeSize(range);
+  const offset = Math.floor(Math.random() * size);
+  return numberToIpv4(start + offset);
+}
+
+function sampleIpsFromRanges(ranges, count, seen) {
+  const ips = [];
+  if (!ranges || ranges.length === 0 || count <= 0) {
+    return ips;
+  }
+  const maxAttempts = count * 20;
+  let attempts = 0;
+  while (ips.length < count && attempts < maxAttempts) {
+    attempts += 1;
+    const ip = randomIpv4InRange(pickWeightedRange(ranges));
+    if (seen.has(ip)) continue;
+    seen.add(ip);
+    ips.push(ip);
+  }
+  return ips;
+}
+
+function shuffleInPlace(items) {
+  for (let i = items.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = items[i];
+    items[i] = items[j];
+    items[j] = tmp;
+  }
+  return items;
+}
+
+async function randomIpsFromAllCountries(count) {
+  const index = await loadCountryIpv4Index();
+  const codes = Object.keys(index).filter(
+    (code) => Array.isArray(index[code]) && index[code].length > 0,
+  );
+  if (codes.length === 0) {
+    throw new Error("No IPv4 sample ranges available");
+  }
+
+  const seen = new Set();
+  const ips = [];
+  const order = shuffleInPlace(codes.slice());
+
+  // Prefer one IP per country first so the map spreads out.
+  for (const code of order) {
+    if (ips.length >= count) break;
+    ips.push(...sampleIpsFromRanges(index[code], 1, seen));
+  }
+
+  while (ips.length < count) {
+    const code = codes[Math.floor(Math.random() * codes.length)];
+    const next = sampleIpsFromRanges(index[code], 1, seen);
+    if (next.length === 0) break;
+    ips.push(...next);
+  }
+
+  return ips;
+}
+
+/**
+ * Generate `count` random IPv4 addresses.
+ * Pass ALL_COUNTRIES ("*") to sample across every country.
+ */
+export async function randomIpsForCountry(countryCode, count) {
+  const raw = String(countryCode || "").trim();
+  const n = Math.max(0, Math.min(1000, Math.floor(Number(count) || 0)));
+  if (!raw || n === 0) {
+    return [];
+  }
+  if (raw === ALL_COUNTRIES) {
+    return randomIpsFromAllCountries(n);
+  }
+
+  const code = raw.toUpperCase();
+  const index = await loadCountryIpv4Index();
+  const ranges = index[code];
+  if (!ranges || ranges.length === 0) {
+    throw new Error(`No IPv4 sample ranges for ${code}`);
+  }
+  return sampleIpsFromRanges(ranges, n, new Set());
+}

@@ -99,6 +99,63 @@ function main() {
     writeJson(path.join(OUT_DIR, "ipv4", `${octet}.json`), ranges);
   }
 
+  // Compact per-country IPv4 ranges for client-side random sampling.
+  // Merge adjacent blocks, then keep the largest ranges so the index stays small.
+  const SAMPLE_RANGES_PER_COUNTRY = 128;
+  const asUnsigned = (n: number) => n >>> 0;
+  const mergeIpv4Ranges = (ranges: { s: number; e: number }[]) => {
+    const sorted = ranges
+      .slice()
+      .sort(
+        (a, b) =>
+          asUnsigned(a.s) - asUnsigned(b.s) ||
+          asUnsigned(a.e) - asUnsigned(b.e),
+      );
+    const merged: { s: number; e: number }[] = [];
+    for (const range of sorted) {
+      const last = merged[merged.length - 1];
+      if (last && asUnsigned(last.e) + 1 === asUnsigned(range.s)) {
+        last.e = range.e;
+      } else {
+        merged.push({ s: range.s, e: range.e });
+      }
+    }
+    return merged;
+  };
+  const topIpv4Ranges = (
+    ranges: { s: number; e: number }[],
+    limit: number,
+  ) => {
+    const merged = mergeIpv4Ranges(ranges);
+    if (merged.length <= limit) {
+      return merged;
+    }
+    return merged
+      .map((range) => ({
+        s: range.s,
+        e: range.e,
+        size: asUnsigned(range.e) - asUnsigned(range.s) + 1,
+      }))
+      .sort((a, b) => b.size - a.size)
+      .slice(0, limit)
+      .map(({ s, e }) => ({ s, e }));
+  };
+
+  const countryIpv4 = new Map<string, { s: number; e: number }[]>();
+  for (const range of ipv4) {
+    let bucket = countryIpv4.get(range.code);
+    if (!bucket) {
+      bucket = [];
+      countryIpv4.set(range.code, bucket);
+    }
+    bucket.push({ s: range.start, e: range.end });
+  }
+  const countryIpv4Index: Record<string, { s: number; e: number }[]> = {};
+  for (const [code, ranges] of countryIpv4) {
+    countryIpv4Index[code] = topIpv4Ranges(ranges, SAMPLE_RANGES_PER_COUNTRY);
+  }
+  writeJson(path.join(OUT_DIR, "country-ipv4.json"), countryIpv4Index);
+
   const ipv6 = db.ipv6
     .filter((r) => !SPECIAL_CODES.has(r.code))
     .slice()
@@ -152,12 +209,15 @@ function main() {
       ipv6: "first-hextet (/16), file data/ipv6/{hhhh}.json, entries {su,eu,sl,el,c} as decimal strings",
       details: "data/details.json (no flags)",
       flags: "data/flags/{code}.json with {flag}",
+      countryIpv4:
+        "data/country-ipv4.json → {CC:[{s,e},...]} merged largest ranges for random sampling",
       special: "loopback/private/link-local/cgnat checked client-side, not in chunks",
     },
+    countryIpv4Codes: Object.keys(countryIpv4Index).length,
   });
 
   console.log(
-    `Wrote docs/data: ${ipv4Chunks.size} ipv4 chunks, ${ipv6Chunks.size} ipv6 chunks, ${flagCount} flags`
+    `Wrote docs/data: ${ipv4Chunks.size} ipv4 chunks, ${ipv6Chunks.size} ipv6 chunks, ${flagCount} flags, ${Object.keys(countryIpv4Index).length} country-ipv4`
   );
 }
 
