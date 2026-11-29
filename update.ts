@@ -3,7 +3,6 @@ import { execSync } from "child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import * as path from 'path';
 import * as https from 'https';
-import * as url from 'url';
 import * as zlib from 'zlib';
 import { promisify } from 'util';
 import { ipv4ToNumber, ipv6ToBigInt, RangesData } from ".";
@@ -83,71 +82,139 @@ function ipv4CidrToRange(cidr: string) {
     return { startNumber, endNumber };
 }
 
-const urls = [
-    'https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest',
-    'https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-extended-latest',
-    'https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest',
-    'https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest',
-    'https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest',
+const sources: { id: string; urls: string[] }[] = [
+    {
+        id: "apnic",
+        urls: [
+            "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest",
+            "https://ftp.ripe.net/pub/stats/apnic/delegated-apnic-latest",
+        ],
+    },
+    {
+        id: "afrinic",
+        urls: [
+            "https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-extended-latest",
+            "https://ftp.ripe.net/pub/stats/afrinic/delegated-afrinic-extended-latest",
+        ],
+    },
+    {
+        id: "arin",
+        urls: [
+            "https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
+            "https://ftp.ripe.net/pub/stats/arin/delegated-arin-extended-latest",
+        ],
+    },
+    {
+        id: "lacnic",
+        urls: [
+            "https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-extended-latest",
+            "https://ftp.ripe.net/pub/stats/lacnic/delegated-lacnic-extended-latest",
+        ],
+    },
+    {
+        id: "ripencc",
+        urls: [
+            "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+            "https://ftp.apnic.net/stats/ripe-ncc/delegated-ripencc-extended-latest",
+        ],
+    },
 ];
 
-async function downloadContent(originalUrl: string, retries = 3, timeout = 10000, redirectCount = 0, maxRedirects = 5): Promise<string> {
-    for (let attempt = 1; attempt <= retries; attempt++) {
-        try {
-            return await new Promise((resolve, reject) => {
-                const req = https.get(originalUrl, { family: 4, timeout }, (res) => {
-                    // Handle redirects (301, 302)
-                    if (res.statusCode === 301 || res.statusCode === 302) {
-                        const redirectUrl = res.headers.location;
-                        if (!redirectUrl) {
-                            reject(new Error(`Redirect (${res.statusCode}) without Location header`));
-                            res.resume();
-                            return;
-                        }
-                        if (redirectCount >= maxRedirects) {
-                            reject(new Error(`Max redirects (${maxRedirects}) exceeded`));
-                            res.resume();
-                            return;
-                        }
-                        // Redirecting...
-                        res.resume();
-                        // Resolve the redirect URL relative to the original
-                        const resolvedUrl = url.resolve(originalUrl, redirectUrl);
-                        // Recursively follow redirect
-                        return downloadContent(resolvedUrl, retries, timeout, redirectCount + 1, maxRedirects)
-                            .then(resolve)
-                            .catch(reject);
-                    }
-                    if (res.statusCode !== 200) {
-                        reject(new Error(`Request Failed. Status Code: ${res.statusCode}`));
-                        res.resume();
-                        return;
-                    }
-                    let data = '';
-                    res.on('data', (chunk) => {
-                        data += chunk;
-                    });
-                    res.on('end', () => {
-                        resolve(data);
-                    });
-                });
-                req.on('error', (err) => {
-                    reject(new Error(`Attempt ${attempt}: ${err.message}`));
-                });
-                req.on('timeout', () => {
-                    req.destroy();
-                    reject(new Error(`Attempt ${attempt}: Request timed out`));
-                });
-            });
-        } catch (err) {
-            if (attempt === retries) {
-                throw new Error(`Failed after ${retries} attempts: ${err instanceof Error ? err.message : String(err)}`);
+const STALL_MS = 30000;
+const OVERALL_MS = 180000;
+const MAX_REDIRECTS = 5;
+
+function downloadOnce(originalUrl: string, family: 4 | 6, redirectCount: number): Promise<string> {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let stall: ReturnType<typeof setTimeout> | undefined;
+        let overall: ReturnType<typeof setTimeout> | undefined;
+        let req!: import("http").ClientRequest;
+        const finish = (err: Error | null, value?: string) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(stall);
+            clearTimeout(overall);
+            if (err) reject(err);
+            else resolve(value ?? "");
+        };
+        const fail = (message: string) => {
+            finish(new Error(`IPv${family} ${originalUrl}: ${message}`));
+            req.destroy();
+        };
+        // Node's socket timeout does not fire once response headers have arrived,
+        // so a stalled body would hang the job. These timers cover that gap.
+        const armStall = () => {
+            clearTimeout(stall);
+            stall = setTimeout(() => fail(`no data for ${STALL_MS}ms`), STALL_MS);
+        };
+        req = https.get(originalUrl, {
+            family,
+            headers: { "User-Agent": "ip2country-update" },
+        }, (res) => {
+            armStall();
+            const status = res.statusCode ?? 0;
+            if ([301, 302, 303, 307, 308].includes(status)) {
+                const redirectUrl = res.headers.location;
+                res.resume();
+                clearTimeout(stall);
+                clearTimeout(overall);
+                if (!redirectUrl) {
+                    finish(new Error(`Redirect (${status}) without Location header for ${originalUrl}`));
+                    return;
+                }
+                if (redirectCount >= MAX_REDIRECTS) {
+                    finish(new Error(`Max redirects (${MAX_REDIRECTS}) exceeded for ${originalUrl}`));
+                    return;
+                }
+                const resolvedUrl = new URL(redirectUrl, originalUrl).href;
+                downloadOnce(resolvedUrl, family, redirectCount + 1).then(
+                    (body) => finish(null, body),
+                    (err) => finish(err instanceof Error ? err : new Error(String(err))),
+                );
+                return;
             }
-            // Retrying...
-            await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+            if (status !== 200) {
+                res.resume();
+                finish(new Error(`HTTP ${status} for ${originalUrl}`));
+                return;
+            }
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer | string) => {
+                armStall();
+                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            });
+            res.on("end", () => finish(null, Buffer.concat(chunks).toString("utf8")));
+            res.on("error", (err) => finish(new Error(`IPv${family} ${originalUrl}: ${err.message}`)));
+        });
+        overall = setTimeout(() => fail(`exceeded ${OVERALL_MS}ms`), OVERALL_MS);
+        armStall();
+        req.on("error", (err) => {
+            if (settled) return;
+            finish(new Error(`IPv${family} ${originalUrl}: ${err.message}`));
+        });
+    });
+}
+
+async function downloadSource(source: { id: string; urls: string[] }): Promise<string> {
+    const failures: string[] = [];
+    for (const sourceUrl of source.urls) {
+        for (const family of [4, 6] as const) {
+            try {
+                console.log(`Downloading ${source.id} from ${sourceUrl} over IPv${family}...`);
+                const content = await downloadOnce(sourceUrl, family, 0);
+                if (!content.includes("|ipv4|") && !content.includes("|ipv6|")) {
+                    throw new Error(`IPv${family} ${sourceUrl}: response is not an RIR delegated file`);
+                }
+                return content;
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                console.warn(message);
+                failures.push(message);
+            }
         }
     }
-    throw new Error('downloadContent: All attempts failed and no result was returned.');
+    throw new Error(`Failed to download ${source.id} stats. ${failures.join(" | ")}`);
 }
 
 export async function updateDataFile(datafile:string, detailsfile:string) {
@@ -156,9 +223,8 @@ export async function updateDataFile(datafile:string, detailsfile:string) {
         ipv6: [],
         codeToDetails: JSON.parse(readFileSync(detailsfile, "utf8")),
     };
-    for (const url of urls) {
-        // Downloading url...
-        const content = await downloadContent(url);
+    for (const source of sources) {
+        const content = await downloadSource(source);
         content.split('\n')
             .filter((line: string) => line && !line.startsWith('#'))
             .forEach((line: string) => {
