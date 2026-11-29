@@ -1,5 +1,6 @@
+import { createHash } from "crypto";
 import { execSync } from "child_process";
-import { readFileSync, writeFileSync } from "fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import * as path from 'path';
 import * as https from 'https';
 import * as url from 'url';
@@ -248,15 +249,70 @@ export async function updateDataFile(datafile:string, detailsfile:string) {
     writeFileSync(datafile, compressedData);
 }
 
+function sha256File(file: string): string {
+    return createHash("sha256").update(readFileSync(file)).digest("hex");
+}
+
+// data.json.gz is gitignored, so CI checkouts do not have the file the hash compares against.
+// Pull it out of the latest release tarball (same layout as `npm pack`).
+function restorePreviousDataFile(datafile: string): void {
+    if (existsSync(datafile)) return;
+    console.log("Local data file missing; fetching it from the latest GitHub release...");
+    let tag = "";
+    try {
+        tag = execSync("gh release view --json tagName -q .tagName", { encoding: "utf8" }).trim();
+    } catch (err) {
+        const stderr = err && typeof err === "object" && "stderr" in err ? String((err as { stderr?: unknown }).stderr) : "";
+        const message = `${err instanceof Error ? err.message : String(err)}\n${stderr}`;
+        if (!/release not found|HTTP 404/i.test(message)) {
+            throw err;
+        }
+        console.log("No previous release found; a new data file will be published.");
+        return;
+    }
+    if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
+        throw new Error(`Unexpected release tag from gh: ${tag}`);
+    }
+    const version = tag.slice(1);
+    const tmpDir = path.join("/tmp", `ip2c-previous-${version}`);
+    const tmpTarball = path.join(tmpDir, "package.tgz");
+    rmSync(tmpDir, { recursive: true, force: true });
+    mkdirSync(tmpDir, { recursive: true });
+    const patterns = [`dotmonk-ip2country-${version}.tgz`, `ip2country-${version}.tgz`];
+    let downloaded = false;
+    let lastError: unknown;
+    for (const pattern of patterns) {
+        try {
+            execSync(`gh release download ${tag} -p ${pattern} -O ${tmpTarball}`, { stdio: "pipe" });
+            downloaded = true;
+            break;
+        } catch (err) {
+            // Older releases used the unscoped tarball name.
+            lastError = err;
+        }
+    }
+    if (!downloaded) {
+        const detail = lastError instanceof Error ? lastError.message : String(lastError);
+        throw new Error(`Could not download a package tarball from release ${tag}: ${detail}`);
+    }
+    execSync(`tar -xzf ${tmpTarball} -C ${tmpDir}`);
+    const extracted = path.join(tmpDir, "package", "data.json.gz");
+    if (!existsSync(extracted)) {
+        throw new Error(`Release ${tag} tarball does not contain package/data.json.gz`);
+    }
+    copyFileSync(extracted, datafile);
+}
+
 (async () => {
     if(process.env.THIS_IS_A_GITHUB_AUTOUPDATE !== "1") {
         console.error("This script is intended to be run only by GitHub Actions.");
         process.exit(1);
     }
     console.log("Updating data file...");
-    const hashBefore = execSync(`sha256sum ${DATAFILE} | cut -d' ' -f1`, {encoding: "utf8"}).toString().trim();    
+    restorePreviousDataFile(DATAFILE);
+    const hashBefore = existsSync(DATAFILE) ? sha256File(DATAFILE) : "";
     await updateDataFile(DATAFILE, DETAILSFILE);
-    const hashAfter = execSync(`sha256sum ${DATAFILE} | cut -d' ' -f1`, {encoding: "utf8"}).toString().trim();    
+    const hashAfter = sha256File(DATAFILE);
     if (hashBefore === hashAfter) {
         console.log("Data file is up to date, no changes.");
         process.exit(0);
