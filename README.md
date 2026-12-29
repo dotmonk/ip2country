@@ -23,7 +23,7 @@ npm install @dotmonk/ip2country
 Or from a GitHub Release tarball:
 
 ```sh
-npm install https://github.com/dotmonk/ip2country/releases/download/v1.0.436/dotmonk-ip2country-1.0.436.tgz
+npm install https://github.com/dotmonk/ip2country/releases/download/v1.0.437/dotmonk-ip2country-1.0.437.tgz
 ```
 
 ## Demo
